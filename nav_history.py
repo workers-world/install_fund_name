@@ -2,10 +2,16 @@
 
 区间相对上海日历：1m/3m/6m/1y 为最近 N 个自然日，ytd 为当年 1 月 1 日起。
 涨跌幅相对区间内第一个净值点（与 Admin Baseline 基准一致）。
+
+并发：sync FastAPI 路由走 uvicorn 线程池；冷缓存下多路同时 miss 会并行拉
+akshare 整表 pandas，单容器易 OOM（CF Containers 报 The container just exited）。
+出站用进程内信号量限流，同 (code, range) singleflight 合并重复 miss。
 """
 
 from __future__ import annotations
 
+import os
+import threading
 import time
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
@@ -16,9 +22,35 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 RANGE_DAYS = {"1m": 31, "3m": 92, "6m": 183, "1y": 366}
 CACHE_TTL_SEC = 15 * 60
 
+# 默认 3：兼顾吞吐与单实例内存；可用 NAV_AKSHARE_CONCURRENCY 覆盖（1–8）
+def _parse_akshare_concurrency() -> int:
+    raw = (os.environ.get("NAV_AKSHARE_CONCURRENCY") or "3").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 3
+    return max(1, min(value, 8))
+
+
+AKSHARE_MAX_CONCURRENCY = _parse_akshare_concurrency()
+
 RowFetcher = Callable[[str], list[dict[str, Any]]]
 
 _cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_akshare_sem = threading.BoundedSemaphore(AKSHARE_MAX_CONCURRENCY)
+_inflight_lock = threading.Lock()
+_inflight: dict[tuple[str, str], "_NavFlight"] = {}
+
+
+class _NavFlight:
+    """同 key 并发 miss 的 singleflight 格子。"""
+
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: dict[str, Any] | None = None
+        self.error: BaseException | None = None
 
 
 class InvalidFundCodeError(ValueError):
@@ -39,6 +71,16 @@ class FundNavUpstreamError(RuntimeError):
 
 def clear_nav_cache() -> None:
     _cache.clear()
+
+
+def reset_nav_concurrency_for_tests(*, concurrency: int | None = None) -> None:
+    """测试用：重建信号量并清空 inflight（勿在生产路径调用）。"""
+    global _akshare_sem, AKSHARE_MAX_CONCURRENCY
+    if concurrency is not None:
+        AKSHARE_MAX_CONCURRENCY = max(1, min(int(concurrency), 8))
+    _akshare_sem = threading.BoundedSemaphore(AKSHARE_MAX_CONCURRENCY)
+    with _inflight_lock:
+        _inflight.clear()
 
 
 def shanghai_today(now: datetime | None = None) -> date:
@@ -126,6 +168,7 @@ def rows_from_em_frame(frame: Any) -> list[dict[str, Any]]:
 
 
 def fetch_open_fund_nav_rows(code: str) -> list[dict[str, Any]]:
+    """拉上游净值表。限流在 get_nav_history 的 load 前统一 acquire，此处不再套一层。"""
     try:
         import akshare as ak
     except Exception as exc:  # noqa: BLE001
@@ -138,6 +181,33 @@ def fetch_open_fund_nav_rows(code: str) -> list[dict[str, Any]]:
     if not rows:
         raise FundNavNotFoundError(f"未找到基金净值: {code}")
     return rows
+
+
+def _load_nav_rows(load: RowFetcher, code: str) -> list[dict[str, Any]]:
+    """出站 load 包信号量：限制线程池同时持有的 akshare/pandas 数量。"""
+    with _akshare_sem:
+        return load(code)
+
+
+def _run_nav_miss(
+    *,
+    normalized: str,
+    range_id: str,
+    clock: date,
+    stamp: float,
+    load: RowFetcher,
+    use_cache: bool,
+) -> dict[str, Any]:
+    try:
+        rows = _load_nav_rows(load, normalized)
+    except (FundNavNotFoundError, FundNavUpstreamError, InvalidFundCodeError, InvalidRangeError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise FundNavUpstreamError(f"上游数据源异常: {exc}") from exc
+    payload = build_nav_payload(rows, code=normalized, range_id=range_id, today=clock)
+    if use_cache:
+        _cache[(normalized, range_id)] = (stamp, payload)
+    return payload
 
 
 def get_nav_history(
@@ -159,17 +229,45 @@ def get_nav_history(
         cached = _cache.get(key)
         if cached and stamp - cached[0] < CACHE_TTL_SEC:
             return cached[1]
+
     load = fetcher or fetch_open_fund_nav_rows
+
+    # 同 (code, range) 并发 miss：只让一条真正打上游，其余等结果
+    leader = False
+    with _inflight_lock:
+        flight = _inflight.get(key)
+        if flight is None:
+            flight = _NavFlight()
+            _inflight[key] = flight
+            leader = True
+
+    if not leader:
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        if flight.result is None:
+            raise FundNavUpstreamError(f"净值 singleflight 无结果: {normalized}")
+        return flight.result
+
     try:
-        rows = load(normalized)
-    except (FundNavNotFoundError, FundNavUpstreamError, InvalidFundCodeError, InvalidRangeError):
+        payload = _run_nav_miss(
+            normalized=normalized,
+            range_id=range_id,
+            clock=clock,
+            stamp=stamp,
+            load=load,
+            use_cache=use_cache,
+        )
+        flight.result = payload
+        return payload
+    except BaseException as exc:
+        flight.error = exc
         raise
-    except Exception as exc:  # noqa: BLE001
-        raise FundNavUpstreamError(f"上游数据源异常: {exc}") from exc
-    payload = build_nav_payload(rows, code=normalized, range_id=range_id, today=clock)
-    if use_cache:
-        _cache[key] = (stamp, payload)
-    return payload
+    finally:
+        flight.event.set()
+        with _inflight_lock:
+            if _inflight.get(key) is flight:
+                del _inflight[key]
 
 
 def register_nav_history_routes(app: Any) -> None:

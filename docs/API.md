@@ -317,7 +317,7 @@ python scripts/refresh_fund_holdings.py 000001 010736
 GET /api/v1/funds/{code}/nav-history?range={range}
 ```
 
-开放式基金「单位净值走势」。`range` 为 `1m`、`3m`、`6m`、`1y`、`ytd`，默认 `1y`。区间按上海日历截取；涨跌幅相对区间内第一个净值点。进程内缓存 15 分钟。代码须为 6 位数字。
+开放式基金「单位净值走势」。`range` 为 `1m`、`3m`、`6m`、`1y`、`ytd`，默认 `1y`。区间按上海日历截取；涨跌幅相对区间内第一个净值点。进程内缓存 15 分钟；冷缓存并发 miss 时同 `(code, range)` singleflight，出站 akshare 默认最多 3 路并行（`NAV_AKSHARE_CONCURRENCY`，1–8），避免单容器线程池打爆内存。代码须为 6 位数字。
 
 ```bash
 curl -s "http://127.0.0.1:8000/api/v1/funds/015692/nav-history?range=1y"

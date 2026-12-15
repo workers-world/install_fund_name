@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 import unittest
 from datetime import date
 
@@ -11,6 +13,7 @@ from nav_history import (
     build_nav_payload,
     clear_nav_cache,
     get_nav_history,
+    reset_nav_concurrency_for_tests,
     rows_from_em_frame,
 )
 
@@ -26,6 +29,7 @@ def _rows() -> list[dict]:
 class NavHistoryTests(unittest.TestCase):
     def tearDown(self) -> None:
         clear_nav_cache()
+        reset_nav_concurrency_for_tests(concurrency=3)
 
     def test_ytd_slices_from_jan_1(self) -> None:
         payload = build_nav_payload(
@@ -88,6 +92,91 @@ class NavHistoryTests(unittest.TestCase):
 
         rows = rows_from_em_frame(Frame())
         self.assertEqual(rows, [{"date": "2026-10-16", "value": 1.25}])
+
+    def test_singleflight_same_code_range_fetches_once(self) -> None:
+        """并发同 (code, range) miss：只打一次上游。"""
+        barrier = threading.Barrier(8)
+        calls = {"n": 0}
+        lock = threading.Lock()
+
+        def fetch(_code: str) -> list[dict]:
+            with lock:
+                calls["n"] += 1
+            time.sleep(0.05)
+            return _rows()
+
+        results: list[dict] = []
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            barrier.wait()
+            try:
+                results.append(
+                    get_nav_history(
+                        "015692",
+                        "1y",
+                        today=date(2026, 10, 16),
+                        fetcher=fetch,
+                        now_sec=2000,
+                        use_cache=False,
+                    )
+                )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual({r["code"] for r in results}, {"015692"})
+
+    def test_akshare_semaphore_caps_concurrent_fetches(self) -> None:
+        """不同 code 并发时出站不超过信号量上限。"""
+        reset_nav_concurrency_for_tests(concurrency=2)
+        barrier = threading.Barrier(6)
+        active = {"n": 0, "peak": 0}
+        lock = threading.Lock()
+
+        def fetch(_code: str) -> list[dict]:
+            with lock:
+                active["n"] += 1
+                active["peak"] = max(active["peak"], active["n"])
+            time.sleep(0.08)
+            with lock:
+                active["n"] -= 1
+            return _rows()
+
+        codes = [f"{i:06d}" for i in range(1, 7)]
+        errors: list[BaseException] = []
+
+        def worker(code: str) -> None:
+            barrier.wait()
+            try:
+                get_nav_history(
+                    code,
+                    "1y",
+                    today=date(2026, 10, 16),
+                    fetcher=fetch,
+                    now_sec=3000 + int(code),
+                    use_cache=False,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(code,)) for code in codes]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertLessEqual(active["peak"], 2)
+        self.assertGreaterEqual(active["peak"], 1)
 
 
 if __name__ == "__main__":
