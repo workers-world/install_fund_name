@@ -29,6 +29,33 @@ docker compose logs -f api # 查看日志
 docker compose down        # 停止并移除容器
 ```
 
+### macOS Docker Desktop（R2 镜像包）
+
+组织内将 GHCR 私有镜像导出为 `docker save` 压缩包并写入 R2（与 `workers-world/framework_sdk_cli` 的 npm→R2 同步解耦）。在 Mac 上无需 `docker pull` 私有 GHCR，可从 R2 下载后本地加载。
+
+对象键（在仓库变量 `WW_ARTIFACTS_R2_KEY_PREFIX` 之下，若未设置则无前缀）示例：
+
+- `containers/install_fund_name/install_fund_name-latest.tar.gz`
+- `containers/install_fund_name/install_fund_name-sha-<commit>.tar.gz`（附同名 `.sha256`）
+- `containers/install_fund_name/manifest.json`（tag / digest / sha256 / updatedAt）
+
+1. 在 Cloudflare R2 Dashboard（或已配置的 Access HTTPS 静态前缀）下载 `install_fund_name-latest.tar.gz` 及对应 `.sha256`。
+2. 校验并加载镜像：
+
+```bash
+shasum -a 256 -c install_fund_name-latest.tar.gz.sha256
+gunzip -c install_fund_name-latest.tar.gz | docker load
+```
+
+3. 进入本仓库目录，使用既有 compose（宿主机 **8001** 映射容器 8000）：
+
+```bash
+docker compose up -d
+curl -sS http://127.0.0.1:8001/health
+```
+
+当前 GHCR 构建默认为 `linux/amd64`；Apple Silicon 上 Docker Desktop 可通过模拟运行该镜像。若日后启用多架构 GHCR，可直接 `docker pull` 对应架构 tag。
+
 ### 本地开发
 
 ```bash
