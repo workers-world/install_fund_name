@@ -1,0 +1,84 @@
+# GHCR 镜像 → docker save gzip → R2（独立于 build-image.yml 的 build-push job）。
+#
+# 主路径：workflow_run 在「Build and Push Image」成功后触发。
+# listener 须在仓库默认分支生效；合入前可用 workflow_dispatch 在 PR 分支试跑脚本。
+name: Sync container image to R2
+
+on:
+  workflow_run:
+    workflows: ["Build and Push Image"]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Full git SHA for sha-<sha> tag (optional; always syncs latest)
+        required: false
+        type: string
+
+concurrency:
+  group: sync-install-fund-name-image-to-r2
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+  packages: read
+
+jobs:
+  sync-to-r2:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'workflow_dispatch'
+
+      - uses: actions/checkout@v7
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Resolve image tags
+        id: coords
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_COMMIT_SHA: ${{ inputs.commit_sha }}
+          WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: node .github/scripts/resolve-image-r2-sync-target.mjs
+
+      - name: Install R2 client
+        if: steps.coords.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          npm install --prefix .github/scripts --no-package-lock
+
+      - name: Log in to GHCR
+        if: steps.coords.outputs.skip != 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Sync image tarball to R2
+        if: steps.coords.outputs.skip != 'true'
+        env:
+          IMAGE: ${{ steps.coords.outputs.image }}
+          IMAGE_TAGS: ${{ steps.coords.outputs.tags }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.WW_ARTIFACTS_R2_BUCKET }}
+          R2_KEY_PREFIX: ${{ vars.WW_ARTIFACTS_R2_KEY_PREFIX }}
+        run: |
+          set -euo pipefail
+          if [ -z "${R2_BUCKET:-}" ]; then
+            echo "::error::WW_ARTIFACTS_R2_BUCKET repo variable is not set"
+            exit 1
+          fi
+          node .github/scripts/sync-image-to-r2.mjs
