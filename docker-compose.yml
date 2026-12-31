@@ -1,6 +1,10 @@
 services:
   api:
-    build: .
+    build:
+      context: .
+      args:
+        PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
+        PIP_FALLBACK_INDEX_URL: https://pypi.org/simple
     container_name: instrument-lookup-api
     ports:
       - "8001:8000"
