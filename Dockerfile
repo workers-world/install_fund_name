@@ -2,10 +2,16 @@ FROM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/python:3.12-slim-bookwor
 
 WORKDIR /app
 
+# GitHub-hosted CI / GHCR builds default to official PyPI. Local China builds
+# can pass PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/.
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PIP_FALLBACK_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-    PIP_TRUSTED_HOST=mirrors.aliyun.com
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=60 \
+    PIP_RETRIES=5
 
 RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g; s|security.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
@@ -13,7 +19,12 @@ RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g; s|security.debian.org|mi
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" -r requirements.txt \
+    || pip install --no-cache-dir --index-url "${PIP_FALLBACK_INDEX_URL}" \
+        --trusted-host mirrors.aliyun.com \
+        --trusted-host pypi.org \
+        --trusted-host files.pythonhosted.org \
+        -r requirements.txt
 
 COPY lookup.py holdings.py app.py trade_calendar.py nav_history.py reverse.py ./
 COPY scripts ./scripts
